@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Create your account</title>
+<style>
+  :root {
+    --bg: #eef3f1;
+    --panel: #ffffff;
+    --ink: #14211c;
+    --muted: #5b6b64;
+    --line: #cfdad5;
+    --accent: #0f6b57;
+    --accent-ink: #ffffff;
+    --error: #b3261e;
+    --ok: #0f6b57;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0e1613; --panel: #16221d; --ink: #e8f1ed; --muted: #9db0a8;
+      --line: #2a3b34; --accent: #3fbf9f; --accent-ink: #06231b;
+      --error: #ff8a80; --ok: #3fbf9f; color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center;
+    padding: 24px 16px; background: var(--bg); color: var(--ink);
+    font-family: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  }
+  .card {
+    width: 100%; max-width: 520px; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 14px; padding: 28px;
+  }
+  h1 { margin: 0 0 4px; font-size: 1.5rem; }
+  .sub { margin: 0 0 22px; color: var(--muted); font-size: .95rem; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 480px) { .row { grid-template-columns: 1fr; } }
+  label { display: block; margin-bottom: 14px; font-size: .9rem; font-weight: 600; }
+  input, select {
+    width: 100%; margin-top: 6px; padding: 11px 12px; font: inherit; font-weight: 400;
+    color: var(--ink); background: transparent; border: 1px solid var(--line); border-radius: 8px;
+  }
+  input:focus-visible, select:focus-visible, button:focus-visible {
+    outline: 3px solid var(--accent); outline-offset: 2px;
+  }
+  select option { color: #000; }
+  .hint { font-weight: 400; color: var(--muted); font-size: .8rem; }
+  button {
+    width: 100%; padding: 12px; margin-top: 6px; font: inherit; font-weight: 600;
+    color: var(--accent-ink); background: var(--accent); border: 0; border-radius: 8px; cursor: pointer;
+  }
+  button:disabled { opacity: .6; cursor: wait; }
+  #msg { margin-top: 14px; font-size: .92rem; min-height: 1.2em; }
+  #msg.error { color: var(--error); }
+  #msg.ok { color: var(--ok); }
+</style>
+</head>
+<body>
+<main class="card">
+  <h1>Create your account</h1>
+  <p class="sub">Register with your roll number to continue.</p>
+
+  <form id="regForm" novalidate>
+    <div class="row">
+      <label>Roll number
+        <input name="roll_no" required autocomplete="username">
+      </label>
+      <label>First name
+        <input name="first_name" required autocomplete="given-name">
+      </label>
+    </div>
+    <div class="row">
+      <label>Gender
+        <select name="gender" required>
+          <option value="">Select</option>
+          <option>Male</option>
+          <option>Female</option>
+          <option>Other</option>
+        </select>
+      </label>
+      <label>Mobile number
+        <input name="mobile" required inputmode="numeric" maxlength="10" pattern="\d{10}" autocomplete="tel">
+      </label>
+    </div>
+    <label>Designation
+      <input name="designation" required>
+    </label>
+    <label>Password <span class="hint">at least 6 characters</span>
+      <input name="password" type="password" required minlength="6" autocomplete="new-password">
+    </label>
+    <label>Profile picture <span class="hint">optional, PNG, JPG or WebP, up to 2 MB</span>
+      <input name="profile_pic" type="file" accept="image/png,image/jpeg,image/webp">
+    </label>
+    <button id="submitBtn" type="submit">Create account</button>
+    <div id="msg" role="status" aria-live="polite"></div>
+  </form>
+</main>
+
+<script src="config.js"></script>
+<script>
+  const API_URL = window.API_URL;
+
+  const form = document.getElementById("regForm");
+  const msg = document.getElementById("msg");
+  const btn = document.getElementById("submitBtn");
+
+  function show(text, type) {
+    msg.textContent = text;
+    msg.className = type || "";
+  }
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!form.checkValidity()) {
+      form.reportValidity();
+      return;
+    }
+    btn.disabled = true;
+    show("Creating your account…");
+    try {
+      const res = await fetch(API_URL + "/register", {
+        method: "POST",
+        body: new FormData(form),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        show(data.detail || "Could not create the account. Try again.", "error");
+      } else {
+        show("Account created. You can sign in now.", "ok");
+        form.reset();
+      }
+    } catch (err) {
+      show("Cannot reach the server. Check that the backend is running.", "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+</script>
+</body>
+</html>
