@@ -1,3 +1,4 @@
+import hmac
 import os
 import re
 import time
@@ -5,12 +6,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import bcrypt
+from bson import ObjectId
+from bson.errors import InvalidId
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from pymongo import ASCENDING, MongoClient
+from pymongo import ASCENDING, DESCENDING, MongoClient
 from pymongo.errors import DuplicateKeyError
 
 load_dotenv()
@@ -23,6 +26,10 @@ ALLOWED_ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",
 client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=8000)
 users = client[DB_NAME][USERS_COLLECTION]
 users.create_index([("roll_no", ASCENDING)], unique=True)
+
+notifications = client[DB_NAME]["notifications"]
+notifications.create_index([("created_at", DESCENDING)])
+ADMIN_KEY = os.getenv("ADMIN_KEY", "")
 
 UPLOAD_DIR = Path("uploads/profile")
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -144,3 +151,107 @@ def login(body: LoginIn):
             "profile_pic": user.get("profile_pic", ""),
         },
     }
+
+
+# ---------------------------------------------------------------- notifications
+# A notification with an empty "to" list goes to everyone; otherwise only to the
+# roll numbers listed in "to". "read_by" holds the roll numbers that have read it.
+
+
+def _visible(roll_no: str) -> dict:
+    return {"$or": [{"to": {"$size": 0}}, {"to": roll_no}]}
+
+
+def _check_user(roll_no: str) -> str:
+    roll_no = roll_no.strip()
+    if not roll_no or not users.find_one({"roll_no": roll_no}, {"_id": 1}):
+        raise HTTPException(404, "User not found.")
+    return roll_no
+
+
+class NotificationIn(BaseModel):
+    title: str
+    body: str
+    to: list[str] = []
+
+
+@app.post("/notifications", status_code=201)
+def create_notification(
+    payload: NotificationIn, x_admin_key: str | None = Header(default=None)
+):
+    if (
+        not ADMIN_KEY
+        or not x_admin_key
+        or not hmac.compare_digest(x_admin_key.encode(), ADMIN_KEY.encode())
+    ):
+        raise HTTPException(403, "Not allowed.")
+    title = payload.title.strip()
+    body = payload.body.strip()
+    if not title or not body:
+        raise HTTPException(400, "Title and message are required.")
+    if len(title) > 120 or len(body) > 1000:
+        raise HTTPException(400, "Title max 120 and message max 1000 characters.")
+    doc = {
+        "title": title,
+        "body": body,
+        "to": [r.strip() for r in payload.to if r.strip()],
+        "read_by": [],
+        "created_at": datetime.now(timezone.utc),
+    }
+    result = notifications.insert_one(doc)
+    return {"message": "Notification created.", "id": str(result.inserted_id)}
+
+
+@app.get("/notifications")
+def list_notifications(
+    roll_no: str = Query(...), limit: int = Query(50, ge=1, le=100)
+):
+    roll_no = _check_user(roll_no)
+    items = []
+    cursor = notifications.find(_visible(roll_no)).sort("created_at", -1).limit(limit)
+    for d in cursor:
+        items.append(
+            {
+                "id": str(d["_id"]),
+                "title": d.get("title", ""),
+                "body": d.get("body", ""),
+                "created_at": d["created_at"].isoformat() + "Z",
+                "read": roll_no in d.get("read_by", []),
+            }
+        )
+    return {"items": items}
+
+
+@app.get("/notifications/unread-count")
+def unread_count(roll_no: str = Query(...)):
+    roll_no = _check_user(roll_no)
+    count = notifications.count_documents(
+        {"$and": [_visible(roll_no), {"read_by": {"$ne": roll_no}}]}
+    )
+    return {"count": count}
+
+
+@app.post("/notifications/read-all")
+def read_all(roll_no: str = Query(...)):
+    roll_no = _check_user(roll_no)
+    result = notifications.update_many(
+        {"$and": [_visible(roll_no), {"read_by": {"$ne": roll_no}}]},
+        {"$addToSet": {"read_by": roll_no}},
+    )
+    return {"updated": result.modified_count}
+
+
+@app.post("/notifications/{notification_id}/read")
+def read_one(notification_id: str, roll_no: str = Query(...)):
+    roll_no = _check_user(roll_no)
+    try:
+        oid = ObjectId(notification_id)
+    except (InvalidId, TypeError):
+        raise HTTPException(400, "Invalid notification id.")
+    result = notifications.update_one(
+        {"$and": [{"_id": oid}, _visible(roll_no)]},
+        {"$addToSet": {"read_by": roll_no}},
+    )
+    if result.matched_count == 0:
+        raise HTTPException(404, "Notification not found.")
+    return {"message": "Marked as read."}
