@@ -1,3 +1,7 @@
 .env
 __pycache__/
 uploads/
+build/
+.dart_tool/
+serviceAccountKey.json
+*firebase-adminsdk*.json

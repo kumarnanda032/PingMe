@@ -6,10 +6,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import bcrypt
+import firebase_admin
+from firebase_admin import credentials, messaging
 from bson import ObjectId
 from bson.errors import InvalidId
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -30,6 +32,33 @@ users.create_index([("roll_no", ASCENDING)], unique=True)
 notifications = client[DB_NAME]["notifications"]
 notifications.create_index([("created_at", DESCENDING)])
 ADMIN_KEY = os.getenv("ADMIN_KEY", "")
+
+devices = client[DB_NAME]["devices"]
+devices.create_index([("token", ASCENDING)], unique=True)
+devices.create_index([("roll_no", ASCENDING)])
+
+
+def _init_firebase() -> bool:
+    """Load the Firebase service account key. Push is simply off if it is missing."""
+    candidates = [
+        os.getenv("FIREBASE_CREDENTIALS", ""),
+        "/etc/secrets/serviceAccountKey.json",  # Render secret file
+        str(Path(__file__).parent / "serviceAccountKey.json"),  # local
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            try:
+                firebase_admin.initialize_app(credentials.Certificate(path))
+                print(f"[push] Firebase ready ({path})")
+                return True
+            except Exception as exc:  # noqa: BLE001
+                print(f"[push] Firebase init failed: {exc}")
+                return False
+    print("[push] No Firebase key found, push notifications are disabled.")
+    return False
+
+
+PUSH_ENABLED = _init_firebase()
 
 UPLOAD_DIR = Path("uploads/profile")
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -177,7 +206,9 @@ class NotificationIn(BaseModel):
 
 @app.post("/notifications", status_code=201)
 def create_notification(
-    payload: NotificationIn, x_admin_key: str | None = Header(default=None)
+    payload: NotificationIn,
+    background_tasks: BackgroundTasks,
+    x_admin_key: str | None = Header(default=None),
 ):
     if (
         not ADMIN_KEY
@@ -199,7 +230,12 @@ def create_notification(
         "created_at": datetime.now(timezone.utc),
     }
     result = notifications.insert_one(doc)
-    return {"message": "Notification created.", "id": str(result.inserted_id)}
+    background_tasks.add_task(_send_push, str(result.inserted_id), title, body, doc["to"])
+    return {
+        "message": "Notification created.",
+        "id": str(result.inserted_id),
+        "push": PUSH_ENABLED,
+    }
 
 
 @app.get("/notifications")
@@ -255,3 +291,74 @@ def read_one(notification_id: str, roll_no: str = Query(...)):
     if result.matched_count == 0:
         raise HTTPException(404, "Notification not found.")
     return {"message": "Marked as read."}
+
+
+# ---------------------------------------------------------------- push (FCM)
+
+
+class DeviceIn(BaseModel):
+    roll_no: str
+    token: str
+
+
+class DeviceTokenIn(BaseModel):
+    token: str
+
+
+@app.post("/devices")
+def register_device(body: DeviceIn):
+    """Save the phone's FCM token. A token belongs to one user at a time."""
+    roll_no = _check_user(body.roll_no)
+    token = body.token.strip()
+    if not token or len(token) > 4096:
+        raise HTTPException(400, "Invalid device token.")
+    devices.update_one(
+        {"token": token},
+        {"$set": {"roll_no": roll_no, "updated_at": datetime.now(timezone.utc)}},
+        upsert=True,
+    )
+    return {"message": "Device registered."}
+
+
+@app.post("/devices/unregister")
+def unregister_device(body: DeviceTokenIn):
+    devices.delete_one({"token": body.token.strip()})
+    return {"message": "Device removed."}
+
+
+def _send_push(notification_id: str, title: str, body: str, to: list[str]) -> None:
+    if not PUSH_ENABLED:
+        return
+    query = {"roll_no": {"$in": to}} if to else {}
+    tokens = [d["token"] for d in devices.find(query, {"token": 1})]
+    if not tokens:
+        print("[push] no registered devices for this notification")
+        return
+    for i in range(0, len(tokens), 500):  # FCM allows 500 tokens per call
+        chunk = tokens[i : i + 500]
+        message = messaging.MulticastMessage(
+            tokens=chunk,
+            notification=messaging.Notification(title=title, body=body),
+            data={"type": "notification", "id": notification_id},
+            android=messaging.AndroidConfig(priority="high"),
+        )
+        try:
+            resp = messaging.send_each_for_multicast(message)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[push] send failed: {exc}")
+            continue
+        dead = [
+            chunk[j]
+            for j, r in enumerate(resp.responses)
+            if not r.success
+            and isinstance(
+                r.exception,
+                (messaging.UnregisteredError, messaging.SenderIdMismatchError),
+            )
+        ]
+        if dead:
+            devices.delete_many({"token": {"$in": dead}})
+        print(
+            f"[push] sent={resp.success_count} failed={resp.failure_count} "
+            f"removed={len(dead)}"
+        )

@@ -5,3 +5,4 @@ dnspython
 bcrypt
 python-dotenv
 python-multipart
+firebase-admin
